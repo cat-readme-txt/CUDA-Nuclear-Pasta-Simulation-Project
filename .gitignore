@@ -2,3 +2,4 @@
 bin/*
 checkpoints/*
 .DS_Store
+*.local*

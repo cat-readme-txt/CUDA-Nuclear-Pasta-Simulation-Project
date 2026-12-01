@@ -19,9 +19,9 @@
   table[x=dt, y=epsilon, col sep=comma]
   {checkpoints/m3_energy_scaling.csv};
 \addlegendentry{Measured NVE error, $N=200$}
-\addplot+[red, thick, mark=none, domain=0.015625:1, samples=2]
+\addplot+[red, thick, mark=none, domain=0.0009765625:1, samples=2]
   {\epsilonatone*x^2};
-\addlegendentry{Slope-2 reference, anchored at $\Delta t=1$}
+\addlegendentry{Slope-2 reference, fitted interval $[1/1024,1]$}
 \end{loglogaxis}
 \end{tikzpicture}
 \end{document}

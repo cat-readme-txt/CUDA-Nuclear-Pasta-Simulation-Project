@@ -1,0 +1,26 @@
+\documentclass{standalone}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+
+\begin{document}
+\begin{tikzpicture}
+\begin{semilogxaxis}[
+  width=12cm,
+  height=8cm,
+  log basis x=2,
+  xtick={32,64,128,256,512},
+  xticklabels={32,64,128,256,512},
+  xlabel={G2 threads per block},
+  ylabel={Milliseconds per force and potential evaluation},
+  grid=major,
+  legend pos=north east,
+]
+\addplot+[blue, mark=*]
+  table[x=block, y=g2_ms, col sep=comma]{checkpoints/g2_tiles.csv};
+\addlegendentry{G2 tiled}
+\addplot+[red, dashed, mark=none]
+  table[x=block, y=g1_ms, col sep=comma]{checkpoints/g2_tiles.csv};
+\addlegendentry{G1 at 256 threads per block}
+\end{semilogxaxis}
+\end{tikzpicture}
+\end{document}

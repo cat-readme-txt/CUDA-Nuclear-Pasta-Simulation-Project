@@ -1,234 +1,22 @@
-// Units: positions in fm, density in fm^-3, velocities in c, time in fm/c.
-// All doubles use max_digits10 and the classic locale for lossless round-trip.
-
 // Build and run from the repository root: make tests
+#include "pasta_core.hpp"
 
 #include <algorithm>
-#include <array>
-#include <chrono>
 #include <cmath>
-#include <cstdint>
-#include <cstring>
-#include <fstream>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <locale>
-#include <map>
-#include <numbers>
-#include <random>
-#include <stdexcept>
-#include <string>
+#include <optional>
 #include <utility>
-#include <vector>
 
-void require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
+namespace {
 
-bool same_bits(double a, double b) {
-    return std::memcmp(&a, &b, sizeof(double)) == 0;
-}
+using namespace pasta;
 
 void near(double actual, double expected) {
     require(std::abs(actual - expected) < 1e-12, "Geometry hand check failed");
-}
-
-double minimum_image(double displacement, double L) {
-    // Handles displacements spanning multiple boxes. At a half-box tie either
-    // endpoint is possible; nearbyint keeps opposite displacements antisymmetric.
-    return displacement - L * std::nearbyint(displacement / L);
-}
-
-double distance(double xi, double yi, double zi,
-                double xj, double yj, double zj, double L) {
-    const double dx = minimum_image(xi - xj, L);
-    const double dy = minimum_image(yi - yj, L);
-    const double dz = minimum_image(zi - zj, L);
-    return std::sqrt(dx * dx + dy * dy + dz * dz);
-}
-
-double wrap(double position, double L) {
-    const double wrapped = position - L * std::floor(position / L);
-    return (wrapped == 0.0 || wrapped >= L) ? 0.0 : wrapped;
-}
-
-struct State {
-    // Inputs N and density will be used to determine L.
-    double density = 100.0 / (20.0 * 20.0 * 20.0);
-    double proton_fraction = 0.3;
-    double cutoff = 8.0;          // Geometry-test value
-    struct ModelParameters {
-        double a = 110.0, b = -26.0, c = 24.0;
-        double width = 1.25, charge = 1.44, lambda = 10.0, mass = 939.0;
-    } model;
-    double initial_temperature = 1.0;
-    std::string thermostat = "nve";
-    double dt = 0.5;
-    double time = 0.0;
-    std::uint64_t step = 0;
-    std::uint64_t seed = 20261006;
-    std::string code_version = "M3-v1";
-    std::mt19937_64 rng;
-    std::vector<double> x, y, z, vx, vy, vz;
-    std::vector<int> species;
-
-    std::size_t size() const { return x.size(); }
-    double box_length() const {
-        return std::cbrt(static_cast<double>(size()) / density);
-    }
-};
-
-void validate(const State& s) {
-    require(s.size() > 0 && s.size() <= 1000, "M1 requires 1 <= N <= 1000");
-    require(std::isfinite(s.density) && s.density > 0.0, "Invalid density");
-    require(std::isfinite(s.proton_fraction) && s.proton_fraction >= 0.0 &&
-                s.proton_fraction <= 1.0, "Invalid proton fraction");
-    const double L = s.box_length();
-    require(std::isfinite(L) && L > 0.0, "Invalid box length");
-    require(std::isfinite(s.cutoff) && s.cutoff > 0.0 && s.cutoff <= L / 2.0,
-            "Cutoff must satisfy 0 < r_c <= L/2");
-    require(std::isfinite(s.dt) && s.dt > 0.0 &&
-                std::isfinite(s.time) && s.time >= 0.0, "Invalid time or dt");
-    const auto& p = s.model;
-    for (double value : {p.a, p.b, p.c, p.width, p.charge, p.lambda, p.mass})
-        require(std::isfinite(value), "Nonfinite model parameter");
-    require(p.width > 0.0 && p.charge >= 0.0 && p.lambda > 0.0 && p.mass > 0.0,
-            "Invalid model parameter");
-    require(std::isfinite(s.initial_temperature) && s.initial_temperature >= 0.0,
-            "Invalid initial temperature");
-    require(s.thermostat == "nve", "Only nve is implemented");
-    for (const auto* array : {&s.x, &s.y, &s.z, &s.vx, &s.vy, &s.vz}) {
-        require(array->size() == s.size(), "State array length mismatch");
-        for (double value : *array)
-            require(std::isfinite(value), "Nonfinite state value");
-    }
-    for (const auto* array : {&s.x, &s.y, &s.z})
-        for (double value : *array)
-            require(value >= 0.0 && value < L, "Positions must be in [0,L)");
-    require(s.species.size() == s.size(), "Species array length mismatch");
-    for (int species : s.species)
-        require(species == 0 || species == 1, "Unknown species label");
-    require(static_cast<std::size_t>(std::count(s.species.begin(), s.species.end(), 1)) ==
-                static_cast<std::size_t>(std::floor(s.proton_fraction * s.size())),
-            "Proton count disagrees with proton fraction");
-}
-
-struct PairParameters {
-    double a, b, k, cutoff_potential, cutoff_force;
-};
-
-struct Model {
-    State::ModelParameters parameters;
-    double cutoff;
-    std::array<PairParameters, 4> pairs; // nn, np, pn, pp.
-};
-
-double raw_potential(double r, const PairParameters& pair, const Model& model) {
-    const double r2 = r * r;
-    const double width = model.parameters.width;
-    const double nuclear = pair.a * std::exp(-r2 / width) +
-                           pair.b * std::exp(-r2 / (2.0 * width));
-    if (pair.k == 0.0) return nuclear;
-    require(r > 0.0, "Coincident protons have divergent Coulomb energy");
-    return nuclear + pair.k * std::exp(-r / model.parameters.lambda) / r;
-}
-
-double raw_radial_force(double r, const PairParameters& pair, const Model& model) {
-    const double r2 = r * r;
-    const double width = model.parameters.width;
-    const double nuclear = (2.0 * pair.a * r / width) * std::exp(-r2 / width) +
-                           (pair.b * r / width) * std::exp(-r2 / (2.0 * width));
-    if (pair.k == 0.0) return nuclear;
-    require(r > 0.0, "Coincident protons have divergent Coulomb force");
-    return nuclear + pair.k * std::exp(-r / model.parameters.lambda) *
-                     (1.0 / (model.parameters.lambda * r) + 1.0 / r2);
-}
-
-Model make_model(const State& s) {
-    Model model{s.model, s.cutoff, {}};
-    for (int i = 0; i < 2; ++i) {
-        for (int j = 0; j < 2; ++j) {
-            const double tau_product = (i == j) ? 1.0 : -1.0;
-            PairParameters pair{s.model.a, s.model.b + s.model.c * tau_product,
-                                (i == 1 && j == 1) ? s.model.charge : 0.0, 0.0, 0.0};
-            pair.cutoff_potential = raw_potential(s.cutoff, pair, model);
-            pair.cutoff_force = raw_radial_force(s.cutoff, pair, model);
-            model.pairs[2 * i + j] = pair;
-        }
-    }
-    return model;
-}
-
-double pair_potential(double r, const PairParameters& pair, const Model& model) {
-    if (r >= model.cutoff) return 0.0;
-    // V_sf(r) = V(r) - V(rc) + (r - rc) F(rc), with F = -dV/dr.
-    return raw_potential(r, pair, model) - pair.cutoff_potential +
-           (r - model.cutoff) * pair.cutoff_force;
-}
-
-double pair_radial_force(double r, const PairParameters& pair, const Model& model) {
-    if (r >= model.cutoff) return 0.0;
-    return raw_radial_force(r, pair, model) - pair.cutoff_force;
-}
-
-struct Forces {
-    std::vector<double> x, y, z;
-    double potential = 0.0;
-};
-
-Forces calculate_forces(const State& s) {
-    const Model model = make_model(s);
-    Forces result{std::vector<double>(s.size(), 0.0), std::vector<double>(s.size(), 0.0),
-                  std::vector<double>(s.size(), 0.0), 0.0};
-    const double L = s.box_length();
-    const double cutoff2 = s.cutoff * s.cutoff;
-    for (std::size_t i = 0; i < s.size(); ++i) {
-        for (std::size_t j = i + 1; j < s.size(); ++j) {
-            const double dx = minimum_image(s.x[i] - s.x[j], L);
-            const double dy = minimum_image(s.y[i] - s.y[j], L);
-            const double dz = minimum_image(s.z[i] - s.z[j], L);
-            const double r2 = dx * dx + dy * dy + dz * dz;
-            if (r2 >= cutoff2) continue;
-            const PairParameters& pair = model.pairs[2 * s.species[i] + s.species[j]];
-            const double r = std::sqrt(r2);
-            result.potential += pair_potential(r, pair, model);
-            if (r2 == 0.0) continue; // Finite nuclear overlap has no direction.
-            const double factor = pair_radial_force(r, pair, model) / r;
-            const double fx = factor * dx, fy = factor * dy, fz = factor * dz;
-            result.x[i] += fx; result.x[j] -= fx;
-            result.y[i] += fy; result.y[j] -= fy;
-            result.z[i] += fz; result.z[j] -= fz;
-        }
-    }
-    return result;
-}
-
-double kinetic_energy(const State& s) {
-    double energy = 0.0;
-    for (std::size_t i = 0; i < s.size(); ++i)
-        energy += 0.5 * s.model.mass *
-                  (s.vx[i] * s.vx[i] + s.vy[i] * s.vy[i] + s.vz[i] * s.vz[i]);
-    return energy;
-}
-
-double total_energy(const State& s) {
-    validate(s);
-    return kinetic_energy(s) + calculate_forces(s).potential;
-}
-
-double thomas_fermi_lambda(double density, double proton_fraction) {
-    require(std::isfinite(density) && density > 0.0 &&
-                std::isfinite(proton_fraction) && proton_fraction > 0.0 &&
-                proton_fraction <= 1.0, "Thomas-Fermi screening needs positive n and Yp");
-    constexpr double hbar_c = 197.327;
-    constexpr double fine_structure = 1.0 / 137.036;
-    constexpr double electron_mass = 0.511;
-    const double kf = hbar_c * std::cbrt(3.0 * std::numbers::pi *
-                                        std::numbers::pi * density * proton_fraction);
-    return hbar_c * std::sqrt(std::numbers::pi) /
-           (std::sqrt(4.0 * fine_structure * kf) *
-            std::pow(kf * kf + electron_mass * electron_mass, 0.25));
 }
 
 State make_test_state() {
@@ -252,91 +40,6 @@ State make_test_state() {
     s.vx[0] = -0.0;  // Verification for zero sign
     validate(s);
     return s;
-}
-
-State make_initial_state(std::size_t count, double density, double proton_fraction,
-                         double temperature, double dt, double cutoff, double lambda,
-                         std::uint64_t seed) {
-    require(count >= 2 && count <= 1000, "CPU development run needs 2 <= N <= 1000");
-    require(std::isfinite(temperature) && temperature > 0.0,
-            "Initial temperature must be positive");
-    require(std::isfinite(proton_fraction) && proton_fraction >= 0.0 &&
-                proton_fraction <= 1.0, "Invalid initial proton fraction");
-    State s;
-    s.density = density;
-    s.proton_fraction = proton_fraction;
-    s.initial_temperature = temperature;
-    s.dt = dt;
-    s.cutoff = cutoff;
-    s.model.lambda = lambda;
-    s.seed = seed;
-    for (auto* array : {&s.x, &s.y, &s.z, &s.vx, &s.vy, &s.vz})
-        array->resize(count);
-    s.species.assign(count, 0);
-    s.rng.seed(seed);
-    const double L = s.box_length();
-    require(std::isfinite(L) && L > 0.0, "Invalid initial box length");
-    auto uniform = [&]() {
-        return static_cast<double>(s.rng() >> 11) * 0x1.0p-53 * L;
-    };
-    const auto protons = static_cast<std::size_t>(std::floor(proton_fraction * count));
-    require(protons <= count, "Invalid initial proton count");
-    std::fill_n(s.species.begin(), protons, 1);
-    std::shuffle(s.species.begin(), s.species.end(), s.rng);
-    std::normal_distribution<double> gaussian(0.0,
-                                               std::sqrt(temperature / s.model.mass));
-    for (std::size_t i = 0; i < count; ++i) {
-        s.x[i] = uniform(); s.y[i] = uniform(); s.z[i] = uniform();
-        s.vx[i] = gaussian(s.rng);
-        s.vy[i] = gaussian(s.rng);
-        s.vz[i] = gaussian(s.rng);
-    }
-    for (auto* component : {&s.vx, &s.vy, &s.vz}) {
-        double mean = 0.0;
-        for (double value : *component) mean += value;
-        mean /= static_cast<double>(count);
-        for (double& value : *component) value -= mean;
-    }
-    const double target_kinetic = 0.5 * (3.0 * count - 3.0) * temperature;
-    const double scale = std::sqrt(target_kinetic / kinetic_energy(s));
-    for (auto* component : {&s.vx, &s.vy, &s.vz})
-        for (double& value : *component) value *= scale;
-    validate(s);
-    return s;
-}
-
-std::array<double, 3> momentum(const State& s) {
-    std::array<double, 3> result{};
-    for (std::size_t i = 0; i < s.size(); ++i) {
-        result[0] += s.model.mass * s.vx[i];
-        result[1] += s.model.mass * s.vy[i];
-        result[2] += s.model.mass * s.vz[i];
-    }
-    return result;
-}
-
-void nve_step(State& s, Forces& forces) {
-    require(s.thermostat == "nve", "Velocity Verlet requires nve mode");
-    const double half_kick = s.dt / (2.0 * s.model.mass);
-    const double L = s.box_length();
-    for (std::size_t i = 0; i < s.size(); ++i) {
-        s.vx[i] += half_kick * forces.x[i];
-        s.vy[i] += half_kick * forces.y[i];
-        s.vz[i] += half_kick * forces.z[i];
-        s.x[i] = wrap(s.x[i] + s.dt * s.vx[i], L);
-        s.y[i] = wrap(s.y[i] + s.dt * s.vy[i], L);
-        s.z[i] = wrap(s.z[i] + s.dt * s.vz[i], L);
-    }
-    Forces next = calculate_forces(s); // One new force evaluation per step.
-    for (std::size_t i = 0; i < s.size(); ++i) {
-        s.vx[i] += half_kick * next.x[i];
-        s.vy[i] += half_kick * next.y[i];
-        s.vz[i] += half_kick * next.z[i];
-    }
-    forces = std::move(next);
-    ++s.step;
-    s.time += s.dt;
-    validate(s);
 }
 
 void test_model() {
@@ -402,79 +105,21 @@ void test_model() {
               << worst_relative << "), cutoff continuity, Newton's law, screening\n";
 }
 
-void save_checkpoint(const State& s, const std::string& path) {
-    validate(s);
-    std::ofstream out(path);
-    require(static_cast<bool>(out), "Cannot open checkpoint for writing");
-    out.imbue(std::locale::classic());
-    out << std::setprecision(std::numeric_limits<double>::max_digits10);
-    out << "PASTA_TEXT_V2\n" << s.size() << ' '
-        << std::count(s.species.begin(), s.species.end(), 1) << '\n'
-        << s.density << ' ' << s.box_length() << ' ' << s.proton_fraction << '\n'
-        << s.cutoff << ' ' << s.dt << ' ' << s.time << ' '
-        << s.step << ' ' << s.seed << '\n'
-        << s.model.a << ' ' << s.model.b << ' ' << s.model.c << ' '
-        << s.model.width << ' ' << s.model.charge << ' ' << s.model.lambda << ' '
-        << s.model.mass << ' ' << s.initial_temperature << '\n'
-        << std::quoted(s.thermostat) << ' ' << std::quoted(s.code_version)
-        << '\n' << s.rng << '\n';
-    for (const auto* array : {&s.x, &s.y, &s.z, &s.vx, &s.vy, &s.vz}) {
-        for (double value : *array) out << value << ' ';
-        out << '\n';
-    }
-    for (int species : s.species) out << species << ' ';
-    out << '\n';
-    out.close();
-    require(static_cast<bool>(out), "Checkpoint write failed");
-}
-
-State load_checkpoint(const std::string& path) {
-    std::ifstream in(path);
-    require(static_cast<bool>(in), "Cannot open checkpoint for reading");
-    in.imbue(std::locale::classic());
-    State s;
-    std::string header;
-    std::size_t N = 0, proton_count = 0;
-    double saved_L = 0.0;
-    in >> header >> N >> proton_count;
-    require(in && (header == "M1_TEXT_V1" || header == "PASTA_TEXT_V2"),
-            "Invalid checkpoint header or version");
-    require(N > 0 && N <= 1000 && proton_count <= N, "Invalid checkpoint counts");
-    in >> s.density >> saved_L >> s.proton_fraction
-       >> s.cutoff >> s.dt >> s.time >> s.step >> s.seed;
-    if (header == "PASTA_TEXT_V2") {
-        in >> s.model.a >> s.model.b >> s.model.c >> s.model.width
-           >> s.model.charge >> s.model.lambda >> s.model.mass
-           >> s.initial_temperature >> std::quoted(s.thermostat);
-    }
-    in >> std::quoted(s.code_version) >> s.rng;
-    require(static_cast<bool>(in), "Truncated checkpoint metadata");
-    for (auto* array : {&s.x, &s.y, &s.z, &s.vx, &s.vy, &s.vz}) {
-        array->resize(N);
-        for (double& value : *array) in >> value;
-    }
-    s.species.resize(N);
-    for (int& species : s.species) in >> species;
-    require(static_cast<bool>(in), "Truncated or malformed checkpoint");
-    std::string extra;
-    require(!(in >> extra), "Unexpected trailing checkpoint data");
-    validate(s);
-    require(same_bits(saved_L, s.box_length()), "Saved L disagrees with N/density");
-    require(static_cast<std::size_t>(std::count(s.species.begin(), s.species.end(), 1))
-                == proton_count, "Proton count disagrees with species");
-    return s;
-}
-
 void test_checkpoint(const State& a, const State& b) {
     require(a.size() == b.size() && a.step == b.step && a.seed == b.seed &&
                 a.code_version == b.code_version && a.thermostat == b.thermostat &&
                 a.species == b.species &&
-                a.rng == b.rng, "Checkpoint metadata or RNG changed");
+                a.rng == b.rng && a.schedule.interval == b.schedule.interval &&
+                a.schedule.hold_steps == b.schedule.hold_steps &&
+                a.schedule.cool_steps == b.schedule.cool_steps,
+            "Checkpoint metadata or RNG changed");
     for (const auto& pair : {std::pair{a.density, b.density},
                             std::pair{a.proton_fraction, b.proton_fraction},
                             std::pair{a.cutoff, b.cutoff}, std::pair{a.dt, b.dt},
                             std::pair{a.time, b.time},
                             std::pair{a.initial_temperature, b.initial_temperature},
+                            std::pair{a.schedule.final_temperature,
+                                      b.schedule.final_temperature},
                             std::pair{a.model.a, b.model.a},
                             std::pair{a.model.b, b.model.b},
                             std::pair{a.model.c, b.model.c},
@@ -577,7 +222,7 @@ void test_m3_fast(const std::string& checkpoint_path) {
     Forces continuous_forces = calculate_forces(continuous);
     double maximum_momentum_error = 0.0;
     for (int step = 0; step < 40; ++step) {
-        nve_step(continuous, continuous_forces);
+        cpu_step(continuous, continuous_forces);
         const auto current = momentum(continuous);
         for (std::size_t axis = 0; axis < 3; ++axis)
             maximum_momentum_error = std::max(maximum_momentum_error,
@@ -588,12 +233,12 @@ void test_m3_fast(const std::string& checkpoint_path) {
     require(maximum_momentum_error < 1e-14, "NVE momentum drift is too large");
     State interrupted = initial;
     Forces interrupted_forces = calculate_forces(interrupted);
-    for (int step = 0; step < 20; ++step) nve_step(interrupted, interrupted_forces);
+    for (int step = 0; step < 20; ++step) cpu_step(interrupted, interrupted_forces);
     save_checkpoint(interrupted, checkpoint_path);
-    State resumed = load_checkpoint(checkpoint_path);
+    State resumed = load_checkpoint(checkpoint_path, cpu_particle_limit);
     test_checkpoint(interrupted, resumed);
     Forces resumed_forces = calculate_forces(resumed);
-    for (int step = 0; step < 20; ++step) nve_step(resumed, resumed_forces);
+    for (int step = 0; step < 20; ++step) cpu_step(resumed, resumed_forces);
     test_checkpoint(continuous, resumed);
     std::cout << "PASS: NVE initialization, momentum (max relative drift "
               << maximum_momentum_error << "), and bit-identical restart\n";
@@ -607,9 +252,12 @@ void test_m3_slow(const std::string& csv_path) {
     constexpr std::uint64_t seed = 271828;
     const State initial = make_initial_state(count, density, proton_fraction,
                                               temperature, 0.5, cutoff, lambda, seed);
-    const std::array<double, 8> timesteps{2.0, 1.0, 0.5, 0.25, 0.125,
-                                           0.0625, 0.03125, 0.015625};
-    std::array<double, 8> errors{};
+    constexpr std::array<double, 12> timesteps{
+        2.0, 1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625,
+        1.0 / 128, 1.0 / 256, 1.0 / 512, 1.0 / 1024};
+    constexpr std::size_t fit_start = 1;
+    static_assert(timesteps[fit_start] / timesteps.back() >= 1000);
+    std::array<double, timesteps.size()> errors{};
     std::ofstream csv(csv_path);
     require(static_cast<bool>(csv), "Cannot open timestep sweep CSV");
     csv.imbue(std::locale::classic());
@@ -629,7 +277,7 @@ void test_m3_slow(const std::string& csv_path) {
         const int steps = static_cast<int>(duration / s.dt);
         double mean = 0.0, sum_squared = 0.0;
         for (int step = 1; step <= steps; ++step) {
-            nve_step(s, forces);
+            cpu_step(s, forces);
             const double energy = kinetic_energy(s) + forces.potential;
             require(std::isfinite(energy), "Nonfinite energy in timestep sweep");
             const double delta = energy - mean;
@@ -654,20 +302,20 @@ void test_m3_slow(const std::string& csv_path) {
     csv.close();
     require(static_cast<bool>(csv), "Cannot write timestep sweep CSV");
     double mean_x = 0.0, mean_y = 0.0;
-    for (std::size_t i = 1; i < timesteps.size(); ++i) {
+    for (std::size_t i = fit_start; i < timesteps.size(); ++i) {
         mean_x += std::log(timesteps[i]);
         mean_y += std::log(errors[i]);
     }
-    mean_x /= timesteps.size() - 1;
-    mean_y /= timesteps.size() - 1;
+    mean_x /= timesteps.size() - fit_start;
+    mean_y /= timesteps.size() - fit_start;
     double covariance = 0.0, variance = 0.0;
-    for (std::size_t i = 1; i < timesteps.size(); ++i) {
+    for (std::size_t i = fit_start; i < timesteps.size(); ++i) {
         const double x = std::log(timesteps[i]) - mean_x;
         covariance += x * (std::log(errors[i]) - mean_y);
         variance += x * x;
     }
     const double slope = covariance / variance;
-    std::cout << "M3 sweep: log-log slope (dt <= 1)=" << slope
+    std::cout << "M3 sweep: log-log slope (1/1024 <= dt <= 1)=" << slope
               << " momentum drift=" << momentum_error << '\n';
     require(std::abs(slope - 2.0) <= 0.05, "Energy-error slope is not 2.00 +/- 0.05");
     require(momentum_error < 1e-14, "N=200 momentum drift is too large");
@@ -682,11 +330,11 @@ void test_m3_slow(const std::string& csv_path) {
     const State starting_state = reversible;
     Forces reversible_forces = calculate_forces(reversible);
     for (int step = 0; step < 10000; ++step)
-        nve_step(reversible, reversible_forces);
+        cpu_step(reversible, reversible_forces);
     for (auto* component : {&reversible.vx, &reversible.vy, &reversible.vz})
         for (double& value : *component) value = -value;
     for (int step = 0; step < 10000; ++step)
-        nve_step(reversible, reversible_forces);
+        cpu_step(reversible, reversible_forces);
     double maximum_position_error = 0.0;
     for (std::size_t i = 0; i < reversible.size(); ++i)
         for (const auto& pair : {std::pair{&reversible.x, &starting_state.x},
@@ -707,9 +355,9 @@ void test_m3_slow(const std::string& csv_path) {
     validate(periodic);
     const State periodic_start = periodic;
     Forces periodic_forces = calculate_forces(periodic);
-    for (int step = 0; step < 10000; ++step) nve_step(periodic, periodic_forces);
+    for (int step = 0; step < 10000; ++step) cpu_step(periodic, periodic_forces);
     for (double& velocity : periodic.vx) velocity = -velocity;
-    for (int step = 0; step < 10000; ++step) nve_step(periodic, periodic_forces);
+    for (int step = 0; step < 10000; ++step) cpu_step(periodic, periodic_forces);
     double periodic_error = 0.0;
     for (std::size_t i = 0; i < periodic.size(); ++i)
         periodic_error = std::max(periodic_error,
@@ -721,136 +369,265 @@ void test_m3_slow(const std::string& csv_path) {
     std::cout << "PASS: M3 timestep slope, momentum, and reversibility\n";
 }
 
-std::map<std::string, std::string> parse_options(int argc, char** argv, int start) {
-    require((argc - start) % 2 == 0, "Every option needs a value");
-    std::map<std::string, std::string> options;
-    for (int i = start; i < argc; i += 2) {
-        const std::string key = argv[i];
-        require(key.rfind("--", 0) == 0, "Expected --option value pairs");
-        require(options.emplace(key, argv[i + 1]).second, "Duplicate option");
+class RadialDistribution {
+public:
+    RadialDistribution(const State& s, std::size_t bins)
+        : bins_(bins), width_(s.box_length() / (2.0 * bins)), box_(s.box_length()),
+          pairs_(static_cast<double>(s.size()) * (s.size() - 1) / 2.0) {
+        require(s.size() >= 2 && bins > 0, "g(r) needs two particles and at least one bin");
     }
-    return options;
-}
 
-void check_options(const std::map<std::string, std::string>& options,
-                   const std::vector<std::string>& allowed) {
-    for (const auto& entry : options)
-        require(std::find(allowed.begin(), allowed.end(), entry.first) != allowed.end(),
-                "Unknown option");
-}
+    void sample(const State& s) {
+        const double radius = box_ / 2.0;
+        for (std::size_t i = 0; i < s.size(); ++i) {
+            for (std::size_t j = i + 1; j < s.size(); ++j) {
+                const double r = distance(s.x[i], s.y[i], s.z[i], s.x[j], s.y[j], s.z[j], box_);
+                if (r < radius) {
+                    const auto bin = std::min(static_cast<std::size_t>(r / width_),
+                                              bins_.size() - 1);
+                    ++bins_[bin];
+                }
+            }
+        }
+        ++frames_;
+    }
 
-std::string option_text(const std::map<std::string, std::string>& options,
-                        const std::string& key, const std::string& fallback) {
-    const auto found = options.find(key);
-    return found == options.end() ? fallback : found->second;
-}
+    double inner_radius(std::size_t bin) const { return bin * width_; }
 
-double parse_number(const std::string& value) {
-    std::size_t used = 0;
-    const double result = std::stod(value, &used);
-    require(used == value.size() && std::isfinite(result), "Invalid real-number option");
-    return result;
-}
+    double value(std::size_t bin) const {
+        require(frames_ > 0, "No sampled frames for g(r)");
+        const double lo = inner_radius(bin), hi = inner_radius(bin + 1);
+        const double shell_volume = (4.0 * pi / 3.0) * (hi * hi * hi - lo * lo * lo);
+        const double expected = frames_ * pairs_ * shell_volume / (box_ * box_ * box_);
+        return bins_[bin] / expected;
+    }
 
-std::uint64_t parse_integer(const std::string& value) {
-    require(!value.empty() && value[0] != '-', "Invalid nonnegative integer option");
-    std::size_t used = 0;
-    const auto result = std::stoull(value, &used);
-    require(used == value.size(), "Invalid integer option");
-    return result;
-}
+    void write(const std::string& path) const {
+        require(frames_ > 0, "No sampled frames for g(r)");
+        std::ofstream out(path);
+        require(static_cast<bool>(out), "Cannot open g(r) CSV");
+        out.imbue(std::locale::classic());
+        out << std::setprecision(std::numeric_limits<double>::max_digits10);
+        out << "r_inner_fm,r_outer_fm,g_r,pair_count,frames\n";
+        for (std::size_t bin = 0; bin < bins_.size(); ++bin)
+            out << inner_radius(bin) << ',' << inner_radius(bin + 1) << ',' << value(bin)
+                << ',' << bins_[bin] << ',' << frames_ << '\n';
+        out.close();
+        require(static_cast<bool>(out), "Cannot write g(r) CSV");
+    }
 
-void write_energy_row(std::ofstream& csv, const State& s, const Forces& forces) {
-    const auto p = momentum(s);
-    const double kinetic = kinetic_energy(s);
-    csv << s.step << ',' << s.time << ',' << s.size() << ',' << s.density << ','
-        << s.proton_fraction << ','
-        << std::count(s.species.begin(), s.species.end(), 1) << ','
-        << s.dt << ',' << s.initial_temperature << ',' << s.seed << ','
-        << s.cutoff << ',' << s.model.a << ',' << s.model.b << ',' << s.model.c
-        << ',' << s.model.width << ',' << s.model.charge << ',' << s.model.lambda
-        << ',' << s.model.mass << ',' << s.thermostat << ',' << s.code_version
-        << ',' << kinetic << ','
-        << forces.potential << ',' << kinetic + forces.potential << ','
-        << p[0] << ',' << p[1] << ',' << p[2] << '\n';
-}
+private:
+    std::vector<std::uint64_t> bins_;
+    double width_, box_, pairs_;
+    std::uint64_t frames_ = 0;
+};
 
-void run_simulation(State& s, std::uint64_t steps, std::uint64_t log_every,
-                    const std::string& checkpoint_path, const std::string& csv_path) {
-    require(steps > 0 && log_every > 0, "Steps and log interval must be positive");
-    require(steps <= std::numeric_limits<std::uint64_t>::max() - s.step,
-            "Step counter would overflow");
-    validate(s);
+void test_m4_fast(const std::string& path) {
+    State s = make_initial_state(64, 0.025, 0.3, 4.0, 0.25, 6.0, 10.0, 90817, true);
+    s.thermostat = "rescale";
+    s.code_version = "M4-v1";
+    s.schedule = {1.5, 5, 10, 30};
     Forces forces = calculate_forces(s);
-    std::ofstream csv(csv_path);
-    require(static_cast<bool>(csv), "Cannot open energy CSV");
-    csv.imbue(std::locale::classic());
-    csv << std::setprecision(std::numeric_limits<double>::max_digits10);
-    csv << "step,time,N,density,proton_fraction,protons,dt,initial_temperature,"
-           "seed,cutoff,a,b,c,width,charge,lambda,mass,thermostat,code_version,kinetic,"
-           "potential,total,px,py,pz\n";
-    write_energy_row(csv, s, forces);
-    const auto start = std::chrono::steady_clock::now();
-    for (std::uint64_t i = 1; i <= steps; ++i) {
-        nve_step(s, forces);
-        if (i % log_every == 0 || i == steps) write_energy_row(csv, s, forces);
+    for (int i = 0; i < 17; ++i) {
+        cpu_step(s, forces);
+        if (rescale_due(s)) near(measured_temperature(s.size(), kinetic_energy(s)),
+                                 s.step <= 10 ? 4.0 : 4.0 - (s.step - 10) * (2.5 / 30.0));
     }
-    const double wall_seconds = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - start).count();
+    save_checkpoint(s, path);
+    State restored = load_checkpoint(path, cpu_particle_limit);
+    test_checkpoint(s, restored);
+    Forces restored_forces = calculate_forces(restored);
+    for (int i = 17; i < 60; ++i) {
+        cpu_step(s, forces);
+        cpu_step(restored, restored_forces);
+        if (rescale_due(s)) {
+            const double expected = s.step >= 40 ? 1.5 : 4.0 - (s.step - 10) * (2.5 / 30.0);
+            near(measured_temperature(s.size(), kinetic_energy(s)), expected);
+        }
+    }
+    test_checkpoint(s, restored);
+
+    State two = make_initial_state(2, 2.0 / 8000.0, 0.5, 1.0, 0.1, 6.0, 10.0, 19);
+    two.x = {0.5, 19.5};
+    two.y = {1.0, 1.0};
+    two.z = {1.0, 1.0};
+    RadialDistribution radial(two, 5);
+    radial.sample(two);
+    near(radial.value(0), 8000.0 / (4.0 * pi * 8.0 / 3.0));
+    near(radial.value(1), 0.0);
+    std::cout << "PASS: M4 temperature schedule, anneal checkpoint and periodic g(r)\n";
+}
+
+struct BlockMean {
+    double mean, standard_error;
+};
+
+BlockMean summarize_blocks(const std::vector<double>& samples) {
+    double mean = 0.0;
+    for (double value : samples) mean += value;
+    mean /= samples.size();
+    double variance_sum = 0.0;
+    for (double value : samples) variance_sum += (value - mean) * (value - mean);
+    return {mean, std::sqrt(variance_sum / (samples.size() * (samples.size() - 1)))};
+}
+
+constexpr std::size_t m4_bins = 32;
+constexpr std::size_t m4_count = 64;
+constexpr double m4_density = 0.025;
+
+struct EquilibrationResult {
+    BlockMean potential;
+    BlockMean temperature;
+    std::array<BlockMean, m4_bins> radial;
+};
+
+EquilibrationResult measure_equilibration(std::uint64_t seed, bool lattice) {
+    constexpr int warmup = 10000, block_count = 12, block_steps = 2000, log_stride = 17;
+    constexpr double temperature = 4.0;
+    State s = make_initial_state(m4_count, m4_density, 0.3, temperature, 0.5, 6.0,
+                                 10.0, seed, lattice);
+    s.thermostat = "rescale";
+    s.schedule = {temperature, 20, 0, 0};
+    Forces forces = calculate_forces(s);
+    for (int i = 0; i < warmup; ++i) cpu_step(s, forces);
+
+    std::vector<double> potential_blocks, temperature_blocks;
+    std::array<std::vector<double>, m4_bins> radial_blocks;
+    for (int block = 0; block < block_count; ++block) {
+        RadialDistribution radial(s, m4_bins);
+        double potential = 0.0, measured = 0.0;
+        int samples = 0;
+        for (int i = 1; i <= block_steps; ++i) {
+            cpu_step(s, forces);
+            if (i % log_stride != 0) continue;
+            potential += forces.potential / s.size();
+            measured += measured_temperature(s.size(), kinetic_energy(s));
+            radial.sample(s);
+            ++samples;
+        }
+        potential_blocks.push_back(potential / samples);
+        temperature_blocks.push_back(measured / samples);
+        for (std::size_t bin = 0; bin < m4_bins; ++bin)
+            radial_blocks[bin].push_back(radial.value(bin));
+    }
+
+    EquilibrationResult result{summarize_blocks(potential_blocks),
+                               summarize_blocks(temperature_blocks), {}};
+    for (std::size_t bin = 0; bin < m4_bins; ++bin)
+        result.radial[bin] = summarize_blocks(radial_blocks[bin]);
+    std::cout << "M4 " << (lattice ? "lattice" : "random") << " seed=" << seed
+              << " T=" << result.temperature.mean << " +/- " << result.temperature.standard_error
+              << " MeV, PE/N=" << result.potential.mean << " +/- "
+              << result.potential.standard_error << " MeV (block standard errors)\n";
+    require(std::abs(result.temperature.mean - temperature) < 0.05,
+            "M4 mean temperature missed the 0.05 MeV fixture tolerance");
+    for (double block_mean : temperature_blocks)
+        require(std::abs(block_mean - temperature) < 0.05,
+                "M4 temperature drifted outside the tolerance in a measurement block");
+    return result;
+}
+
+void test_m4_equilibration(const std::string& path) {
+    const auto first = measure_equilibration(314159, false);
+    const auto second = measure_equilibration(271828, false);
+    const auto lattice = measure_equilibration(173205, true);
+    std::ofstream csv(path);
+    require(static_cast<bool>(csv), "Cannot open M4 comparison CSV");
+    csv.imbue(std::locale::classic());
+    csv << std::setprecision(std::numeric_limits<double>::max_digits10)
+        << "r_mid_fm,g_random_314159,se_random_314159,g_random_271828,se_random_271828,"
+           "g_lattice_173205,se_lattice_173205\n";
+    const double width = std::cbrt(m4_count / m4_density) / (2.0 * m4_bins);
+    for (std::size_t bin = 0; bin < m4_bins; ++bin)
+        csv << (bin + 0.5) * width
+            << ',' << first.radial[bin].mean << ',' << first.radial[bin].standard_error
+            << ',' << second.radial[bin].mean << ',' << second.radial[bin].standard_error
+            << ',' << lattice.radial[bin].mean << ',' << lattice.radial[bin].standard_error
+            << '\n';
     csv.close();
-    require(static_cast<bool>(csv), "Energy CSV write failed");
-    save_checkpoint(s, checkpoint_path);
-    std::cout << std::setprecision(17)
-              << "N=" << s.size() << " step=" << s.step << " time=" << s.time
-              << " dt=" << s.dt << " lambda=" << s.model.lambda << '\n'
-              << "Final energy=" << kinetic_energy(s) + forces.potential << " MeV\n"
-              << "Wall time=" << wall_seconds << " s; time/step="
-              << wall_seconds / steps << " s; particle-steps/s="
-              << static_cast<double>(s.size()) * steps / wall_seconds << '\n'
-              << "Checkpoint: " << checkpoint_path << '\n'
-              << "Energy CSV: " << csv_path << '\n';
+    require(static_cast<bool>(csv), "Cannot write M4 comparison CSV");
+
+    for (const auto* other : {&second, &lattice}) {
+        const double difference = std::abs(first.potential.mean - other->potential.mean);
+        const double pooled_error = std::hypot(first.potential.standard_error,
+                                               other->potential.standard_error);
+        double sum_square = 0.0;
+        for (std::size_t bin = 0; bin < m4_bins; ++bin) {
+            const double delta = first.radial[bin].mean - other->radial[bin].mean;
+            sum_square += delta * delta;
+        }
+        const double rms = std::sqrt(sum_square / m4_bins);
+        std::cout << "M4 comparison: |delta PE/N|=" << difference
+                  << " MeV, 3 pooled SE=" << 3.0 * pooled_error
+                  << " MeV, g(r) RMS difference=" << rms << '\n';
+        require(difference <= 3.0 * pooled_error, "M4 mean potential energies disagree");
+        require(rms < 0.1, "M4 radial-distribution curves disagree");
+    }
+    std::cout << "PASS: M4 equilibration across two random seeds and a lattice start\n";
+}
+
+void run_cpu(State& s, const RunOptions& run, const Options& options) {
+    const std::string gr_path = option_text(options, "--gr", "");
+    require(!gr_path.empty() || (options.count("--gr") == 0 && options.count("--gr-start") == 0 &&
+                                 options.count("--gr-every") == 0 && options.count("--gr-bins") == 0),
+            "g(r) options require a path with --gr");
+    const auto gr_bins = parse_integer(option_text(options, "--gr-bins", "40"));
+    require(gr_bins > 0 && gr_bins <= 4096, "Use 1 to 4096 g(r) bins");
+    const auto gr_every = parse_integer(option_text(options, "--gr-every", "10"));
+    require(gr_every > 0, "g(r) sample interval must be positive");
+    const auto gr_start = options.count("--gr-start") ? parse_integer(options.at("--gr-start")) :
+                                                       s.step + 1;
+    std::optional<RadialDistribution> radial;
+    if (!gr_path.empty()) {
+        const auto gr_output = std::filesystem::weakly_canonical(gr_path);
+        require(gr_output != std::filesystem::weakly_canonical(run.csv_path) &&
+                    gr_output != std::filesystem::weakly_canonical(run.checkpoint_path) &&
+                    (!options.count("--input") ||
+                     gr_output != std::filesystem::weakly_canonical(options.at("--input"))),
+                "g(r) needs a separate output path");
+        const auto first = std::max(s.step, gr_start);
+        const auto remainder = (first - gr_start) % gr_every;
+        const auto offset = remainder == 0 ? 0 : gr_every - remainder;
+        require(first <= s.step + run.steps && offset <= s.step + run.steps - first,
+                "The requested g(r) cadence has no samples in this run");
+        radial.emplace(s, gr_bins);
+    }
+
+    Forces forces = calculate_forces(s);
+    RunLog log(run);
+    Observables values = observe_cpu(s, forces);
+    log.record(s, values);
+    auto sample_radial = [&] {
+        if (radial && s.step >= gr_start && (s.step - gr_start) % gr_every == 0)
+            radial->sample(s);
+    };
+    sample_radial();
+
+    for (std::uint64_t i = 0; i < run.steps; ++i) {
+        cpu_step(s, forces);
+        if ((i + 1) % run.log_every == 0 || i + 1 == run.steps) {
+            values = observe_cpu(s, forces);
+            log.record(s, values);
+        }
+        sample_radial();
+        if (run.should_checkpoint(s.step) && i + 1 < run.steps)
+            save_checkpoint(s, run.checkpoint_path);
+    }
+    save_checkpoint(s, run.checkpoint_path);
+    if (radial) radial->write(gr_path);
+    log.finish(s, values, run);
 }
 
 void run_cli(int argc, char** argv) {
-    const std::string command = argv[1];
+    const bool resume = std::string(argv[1]) == "resume";
     const auto options = parse_options(argc, argv, 2);
-    if (command == "simulate") {
-        check_options(options, {"--n", "--density", "--yp", "--temperature",
-                                "--dt", "--cutoff", "--lambda", "--seed",
-                                "--steps", "--checkpoint", "--csv", "--log-every"});
-        const auto count = parse_integer(option_text(options, "--n", "200"));
-        require(count >= 2 && count <= 1000, "CPU development run needs 2 <= N <= 1000");
-        const double density = parse_number(option_text(options, "--density", "0.05"));
-        const double yp = parse_number(option_text(options, "--yp", "0.3"));
-        const double temperature = parse_number(option_text(options, "--temperature", "1"));
-        const double dt = parse_number(option_text(options, "--dt", "0.5"));
-        const double cutoff = parse_number(option_text(options, "--cutoff", "7"));
-        const std::string screening = option_text(options, "--lambda", "10");
-        const double lambda = screening == "tf" ? thomas_fermi_lambda(density, yp) :
-                                                 parse_number(screening);
-        const auto seed = parse_integer(option_text(options, "--seed", "20261117"));
-        const auto steps = parse_integer(option_text(options, "--steps", "100"));
-        const auto log_every = parse_integer(option_text(options, "--log-every", "1"));
-        State s = make_initial_state(static_cast<std::size_t>(count), density, yp,
-                                     temperature, dt, cutoff, lambda, seed);
-        run_simulation(s, steps, log_every,
-                       option_text(options, "--checkpoint", "checkpoints/run.txt"),
-                       option_text(options, "--csv", "checkpoints/energy.csv"));
-    } else if (command == "resume") {
-        check_options(options, {"--input", "--steps", "--checkpoint", "--csv",
-                                "--log-every"});
-        const std::string input = option_text(options, "--input", "");
-        require(!input.empty(), "resume requires --input checkpoint_path");
-        State s = load_checkpoint(input);
-        const auto steps = parse_integer(option_text(options, "--steps", "100"));
-        const auto log_every = parse_integer(option_text(options, "--log-every", "1"));
-        run_simulation(s, steps, log_every,
-                       option_text(options, "--checkpoint", "checkpoints/resumed.txt"),
-                       option_text(options, "--csv", "checkpoints/resumed_energy.csv"));
-    } else {
-        throw std::runtime_error("Unknown command; use simulate or resume");
-    }
+    check_run_options(options, resume, {"--gr", "--gr-start", "--gr-every", "--gr-bins"});
+    State s = resume ? load_checkpoint(option_text(options, "--input", ""), cpu_particle_limit) :
+                       initial_state_from_options(options, cpu_particle_limit);
+    run_cpu(s, run_options(options, s, resume), options);
 }
+
+} // namespace
 
 int main(int argc, char** argv) try {
     if (argc >= 2 && (std::string(argv[1]) == "simulate" ||
@@ -863,7 +640,12 @@ int main(int argc, char** argv) try {
         test_m3_slow(argc == 3 ? argv[2] : "checkpoints/m3_energy_scaling.csv");
         return 0;
     }
-    require(argc <= 2, "Usage: ./bin/exec [checkpoint_path] or simulate/resume/test-slow");
+    if (argc >= 2 && std::string(argv[1]) == "test-m4") {
+        require(argc <= 3, "Usage: ./bin/exec test-m4 [csv_path]");
+        test_m4_equilibration(argc == 3 ? argv[2] : "checkpoints/m4_equilibration.csv");
+        return 0;
+    }
+    require(argc <= 2, "Usage: ./bin/exec [checkpoint_path] or simulate/resume/test-slow/test-m4");
     const std::string path = (argc == 2) ? argv[1] : "./checkpoints/m1_checkpoint.txt";
     test_geometry();
     std::cout << "PASS: face, edge, corner, half-box, multi-box and random geometry checks\n";
@@ -889,10 +671,11 @@ int main(int argc, char** argv) try {
     test_model();
 
     save_checkpoint(state, path);
-    test_checkpoint(state, load_checkpoint(path));
+    test_checkpoint(state, load_checkpoint(path, cpu_particle_limit));
     std::cout << "PASS: state, parameters, RNG and total energy round-trip bit-identically\n"
               << "Saved " << path << '\n';
     test_m3_fast(path + ".restart");
+    test_m4_fast(path + ".anneal");
     return 0;
 } catch (const std::exception& error) {
     std::cerr << "FAIL: " << error.what() << '\n';

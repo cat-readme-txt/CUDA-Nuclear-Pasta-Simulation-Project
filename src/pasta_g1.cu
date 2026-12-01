@@ -3,6 +3,12 @@
 // Run:   ./bin/pasta_g1 [N|checkpoint.txt] [cutoff] [repeats]
 // CPU only: c++ -x c++ -O2 -std=c++17 src/pasta_g1.cu -o pasta_g1_cpu
 
+#ifdef __CUDACC__
+#include <cuda_runtime.h>
+#endif
+
+#include "pasta_gpu_forces.cuh"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -15,12 +21,7 @@
 #include <string>
 #include <vector>
 
-#ifdef __CUDACC__
-#include <cuda_runtime.h>
-#define HD __host__ __device__
-#else
-#define HD
-#endif
+using namespace pasta_gpu;
 
 void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
@@ -92,25 +93,6 @@ Box read_box(const std::string& source) {
     return b;
 }
 
-struct Pair { double B, K, cutoff_force; };
-struct Model {
-    double width = 1.25, lambda = 10.0, cutoff;
-    Pair pairs[4]; // nn, np, pn, pp.
-};
-
-HD double minimum_image(double d, double L) {
-    return d - L * nearbyint(d / L);
-}
-
-// V(r) = 110 exp(-r^2/width) + B exp(-r^2/(2*width))
-//        + K exp(-r/lambda)/r. Return -V'(r)/r so F_ij = factor*(r_i-r_j).
-HD double raw_factor(double r2, const Pair& p, const Model& m) {
-    const double r = sqrt(r2);
-    return (220.0 / m.width) * exp(-r2 / m.width)
-         + (p.B / m.width) * exp(-r2 / (2.0 * m.width))
-         + p.K * exp(-r / m.lambda) * (1.0 / (m.lambda*r2) + 1.0 / (r2*r));
-}
-
 Model make_model(double cutoff, double L, double lambda) {
     require(std::isfinite(cutoff) && cutoff > 0 && cutoff <= L/2,
             "Require 0 < cutoff <= L/2; try N=200, cutoff=6");
@@ -119,35 +101,10 @@ Model make_model(double cutoff, double L, double lambda) {
     m.lambda = lambda;
     for (int a = 0; a < 2; ++a) for (int b = 0; b < 2; ++b) {
         Pair p{a == b ? -2.0 : -50.0, a == 1 && b == 1 ? 1.44 : 0.0, 0.0};
-        p.cutoff_force = cutoff * raw_factor(cutoff*cutoff, p, m);
+        p.cutoff_force = radial_force_at_cutoff(p, m);
         m.pairs[2*a+b] = p;
     }
     return m;
-}
-
-// Shared arithmetic keeps the CPU/GPU comparison small and easy to follow.
-// Each invocation owns particle i's output. No atomics or shared-memory tiles.
-HD void force_particle(int i, int n, double L, const double* xyz,
-                       const int* species, double* force, const Model& m) {
-    double fx = 0, fy = 0, fz = 0;
-    for (int j = 0; j < n; ++j) {
-        if (i == j) continue;
-        const double dx = minimum_image(xyz[i] - xyz[j], L);
-        const double dy = minimum_image(xyz[n+i] - xyz[n+j], L);
-        const double dz = minimum_image(xyz[2*n+i] - xyz[2*n+j], L);
-        const double r2 = dx*dx + dy*dy + dz*dz;
-        if (r2 >= m.cutoff*m.cutoff) continue;
-        if (r2 == 0) { fx = fy = fz = NAN; break; } // Reject overlaps; no softening.
-        const Pair& p = m.pairs[2*species[i] + species[j]];
-        // Shift radial force by F(cutoff), making it continuous at the cutoff.
-        const double factor = raw_factor(r2, p, m) - p.cutoff_force/sqrt(r2);
-        fx += factor*dx;
-        fy += factor*dy;
-        fz += factor*dz;
-    }
-    force[i] = fx;
-    force[n+i] = fy;
-    force[2*n+i] = fz;
 }
 
 #ifdef __CUDACC__
@@ -158,7 +115,7 @@ void check(cudaError_t error) {
 __global__ void forces_g1(int n, double L, const double* xyz,
                           const int* species, double* force, Model model) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) force_particle(i, n, L, xyz, species, force, model);
+    if (i < n) force_particle<false>(i, n, L, xyz, species, force, nullptr, model);
 }
 
 void run_gpu(const Box& b, const Model& m, const std::vector<double>& cpu,
@@ -232,7 +189,8 @@ int main(int argc, char** argv) try {
     std::vector<double> cpu(3*b.n);
     const auto start = std::chrono::steady_clock::now();
     for (int i = 0; i < b.n; ++i)
-        force_particle(i, b.n, b.L, b.xyz.data(), b.species.data(), cpu.data(), m);
+        force_particle<false>(i, b.n, b.L, b.xyz.data(), b.species.data(),
+                              cpu.data(), nullptr, m);
     const double cpu_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - start).count();
     for (double f : cpu) require(std::isfinite(f), "Nonfinite CPU force; check overlaps");
